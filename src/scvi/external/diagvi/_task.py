@@ -54,6 +54,17 @@ class DiagTrainingPlan(TrainingPlan):
         self.init_blur = 10 * self.sinkhorn_blur  # or another large value
         self.init_reach = 10 * self.sinkhorn_reach  # or another large value
 
+    def forward(self, *args, **kwargs):
+        """Passthrough to the module's forward method."""
+        get_inference_input_kwargs = kwargs.pop("get_inference_input_kwargs", {})
+        get_inference_input_kwargs["full_forward_pass"] = not self.update_only_decoder
+        
+        return self.module(
+            *args,
+            **kwargs,
+            get_inference_input_kwargs=get_inference_input_kwargs,
+        )
+
     @dependencies("geomloss")
     def training_step(self, batch: dict[str, dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
         """Training step."""
@@ -61,17 +72,24 @@ class DiagTrainingPlan(TrainingPlan):
 
         loss_output_objs = []
         for _i, (name, tensors) in enumerate(batch.items()):
-            batch_size = tensors[REGISTRY_KEYS.X_KEY].shape[0]
+            #batch_size = tensors[REGISTRY_KEYS.X_KEY].shape[0]
+            batch_size = tensors[f"{name.upper()}_X_KEY"].shape[0]
 
             self.loss_kwargs.update(
                 {"lam_kl": self.lam_kl, "lam_data": self.lam_data, "mode": name}
             )
+            
             inference_kwargs = {"mode": name}
             generative_kwargs = {"mode": name}
+            get_inference_input_kwargs = {"mode": name}
+            get_generative_input_kwargs = {"mode": name}
+            
 
             _, _, loss_output = self.forward(
                 tensors,
                 loss_kwargs=self.loss_kwargs,
+                get_inference_input_kwargs = get_inference_input_kwargs,
+                get_generative_input_kwargs=get_generative_input_kwargs,
                 inference_kwargs=inference_kwargs,
                 generative_kwargs=generative_kwargs,
             )
@@ -129,7 +147,8 @@ class DiagTrainingPlan(TrainingPlan):
         graph_kl_loss_norm = graph_kl_loss / feature_embeddings.shape[0]
 
         # log individual graph losses
-        total_batch_size = sum(tensors[REGISTRY_KEYS.X_KEY].shape[0] for tensors in batch.values())
+        #total_batch_size = sum(tensors[REGISTRY_KEYS.X_KEY].shape[0] for tensors in batch.values())
+        total_batch_size = sum(tensors[f"{mod.upper()}_X_KEY"].shape[0] for mod in batch.keys())
         self.log(
             "nll_graph",
             graph_likelihood_loss,
@@ -205,17 +224,22 @@ class DiagTrainingPlan(TrainingPlan):
         loss_output_objs = []
 
         for _i, (name, tensors) in enumerate(batch.items()):
-            batch_size = tensors[REGISTRY_KEYS.X_KEY].shape[0]
+            batch_size = tensors[f"{name.upper()}_X_KEY"].shape[0]
 
             self.loss_kwargs.update(
                 {"lam_kl": self.lam_kl, "lam_data": self.lam_data, "mode": name}
             )
             inference_kwargs = {"mode": name}
             generative_kwargs = {"mode": name}
+            get_inference_input_kwargs = {"mode": name}  # Add this
+            get_generative_input_kwargs = {"mode": name}  # Add this
+
 
             _, _, loss_output = self.forward(
                 tensors,
                 loss_kwargs=self.loss_kwargs,
+                get_inference_input_kwargs=get_inference_input_kwargs,  # Add this
+                get_generative_input_kwargs=get_generative_input_kwargs,  # Add this
                 inference_kwargs=inference_kwargs,
                 generative_kwargs=generative_kwargs,
             )
@@ -280,7 +304,8 @@ class DiagTrainingPlan(TrainingPlan):
             + self.lam_class * classification_loss
         )
 
-        total_batch_size = sum(tensors[REGISTRY_KEYS.X_KEY].shape[0] for tensors in batch.values())
+        #total_batch_size = sum(tensors[REGISTRY_KEYS.X_KEY].shape[0] for tensors in batch.values())
+        total_batch_size = sum(tensors[f"{mod.upper()}_X_KEY"].shape[0] for mod in batch.keys())
         self.log(
             "validation_loss",
             total_loss,

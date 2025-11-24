@@ -201,22 +201,28 @@ class DIAGVAE(BaseModuleClass):
             self.classifier_1 = None
 
     def _get_inference_input(
-        self, tensors: dict[str, torch.Tensor]
+        self, 
+        tensors: dict[str, torch.Tensor],
+        mode: str | None = None,
     ) -> dict[str, torch.Tensor | None]:
-        """Prepare input dictionary for the inference step."""
+        """Prepare input dictionary for the inference step."""        
         return {
-            MODULE_KEYS.X_KEY: tensors[REGISTRY_KEYS.X_KEY],
+            #MODULE_KEYS.X_KEY: tensors[REGISTRY_KEYS.X_KEY],
+            MODULE_KEYS.X_KEY: tensors[f"{mode.upper()}_X_KEY"],
         }
 
     def _get_generative_input(
-        self, tensors: dict[str, torch.Tensor], inference_outputs: dict[str, torch.Tensor]
+        self, 
+        tensors: dict[str, torch.Tensor], 
+        inference_outputs: dict[str, torch.Tensor],
+        mode: str | None = None,
     ) -> dict[str, torch.Tensor]:
         """Prepare input dictionary for the generative step."""
         return {
             MODULE_KEYS.Z_KEY: inference_outputs[MODULE_KEYS.Z_KEY],
             MODULE_KEYS.LIBRARY_KEY: inference_outputs[MODULE_KEYS.LIBRARY_KEY],
-            MODULE_KEYS.BATCH_INDEX_KEY: tensors[REGISTRY_KEYS.BATCH_KEY],
-            MODULE_KEYS.Y_KEY: tensors[REGISTRY_KEYS.LABELS_KEY],
+            MODULE_KEYS.BATCH_INDEX_KEY: tensors[f"{mode.upper()}_BATCH_KEY"].long().squeeze(), ## had to change the dtype????
+            MODULE_KEYS.Y_KEY: tensors[f"{mode.upper()}_LABELS_KEY"],
             "v": inference_outputs["v"],
         }
 
@@ -374,7 +380,7 @@ class DIAGVAE(BaseModuleClass):
         mode: str | None = None,
     ) -> LossOutput:
         """Compute the loss for a batch"""
-        x = tensors[REGISTRY_KEYS.X_KEY]
+        x = tensors[f"{mode.upper()}_X_KEY"]
         n_obs = x.shape[0]
         n_var = x.shape[1]
 
@@ -399,12 +405,12 @@ class DIAGVAE(BaseModuleClass):
 
         classification_loss = 0.0
         if self.classifier_0 is not None and mode == self.input_names[0]:
-            y = tensors[REGISTRY_KEYS.LABELS_KEY].ravel().long()
+            y = tensors[f"{mode.upper()}_LABELS_KEY"].ravel().long()
             z_mean = inference_outputs[MODULE_KEYS.QZ_KEY].loc
             y_logits = self.classifier_0(z_mean)
             classification_loss += torch.nn.functional.cross_entropy(y_logits, y, reduction="mean")
         if self.classifier_1 is not None and mode == self.input_names[1]:
-            y = tensors[REGISTRY_KEYS.LABELS_KEY].ravel().long()
+            y = tensors[f"{mode.upper()}_LABELS_KEY"].ravel().long()
             z_mean = inference_outputs[MODULE_KEYS.QZ_KEY].loc
             y_logits = self.classifier_1(z_mean)
             classification_loss += torch.nn.functional.cross_entropy(y_logits, y, reduction="mean")

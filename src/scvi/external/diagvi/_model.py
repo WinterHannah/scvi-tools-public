@@ -3,19 +3,23 @@ import os
 import warnings
 from itertools import cycle
 from typing import Literal
+from scvi.data import fields
 
 import numpy as np
 import pandas as pd
 import scipy.sparse
 import torch
 from anndata import AnnData
+from mudata import MuData
 from sklearn.neighbors import NearestNeighbors
 from torch.utils.data import DataLoader
+#from ._ann_dataloader import AnnDataLoader
+from scvi.external.contrastivevi._contrastive_data_splitting import ContrastiveDataSplitter
 
 from scvi import REGISTRY_KEYS, settings
 from scvi.data import AnnDataManager
 from scvi.data._constants import _MODEL_NAME_KEY, _SETUP_ARGS_KEY
-from scvi.data.fields import CategoricalObsField, LabelsWithUnlabeledObsField, LayerField
+from scvi.data.fields import CategoricalObsField, LabelsWithUnlabeledObsField, LayerField, MuDataLayerField
 from scvi.dataloaders import AnnDataLoader, DataSplitter
 from scvi.external.diagvi._utils import (
     _check_guidance_graph_consisteny,
@@ -64,7 +68,7 @@ class DIAGVI(BaseModelClass, VAEMixin):
     # from torch_geometric.data import Data
     def __init__(
         self,
-        adatas: dict[str, AnnData],
+        adatas: dict[str, AnnData] | MuData,
         # guidance_graph: Data | None = None,
         guidance_graph=None,
         mapping_df: pd.DataFrame | None = None,
@@ -72,6 +76,75 @@ class DIAGVI(BaseModelClass, VAEMixin):
         **model_kwargs: dict,
     ) -> None:
         super().__init__()
+        self.adatas = {mod_key: adatas.mod[mod_key] for mod_key in adatas.mod}
+        self.mdata = adatas
+        self.input_names = [m for m in adatas.mod]
+
+        self.registries_ = []
+        adm = self._get_most_recent_anndata_manager(adatas)
+        self.adm = adm
+        self._register_manager_for_instance(adm)
+        self.registries_.append(adm.registry)
+
+
+        n_inputs = {mod: adatas[mod].n_vars for mod in adatas.mod}
+        n_obs = {mod: adatas[mod].n_obs for mod in adatas.mod}
+        self.n_obs = n_obs
+        n_batches = {mod: adm.summary_stats[f"n_{mod.upper()}_BATCH_KEY"] for mod in adatas.mod}
+        n_labels = {mod: adm.summary_stats[f"n_{mod.upper()}_LABELS_KEY"] for mod in adatas.mod}
+
+        generative_distributions = {
+            mod_key: adatas.mod[mod_key].uns["diagvi_likelihood"] for mod_key in adatas.mod
+        }
+        modalities = {mod_key: adatas.mod[mod_key].uns["diagvi_modality"] for mod_key in adatas.mod}
+        gmm_priors = {mod_key: adatas.mod[mod_key].uns["diagvi_gmm_prior"] for mod_key in adatas.mod}
+        semi_supervised = {
+            mod_key: adatas.mod[mod_key].uns["diagvi_semi_supervised"] for mod_key in adatas.mod
+        }
+        n_mixture_components = {
+            mod_key: adatas.mod[mod_key].uns["diagvi_n_mixture_components"] for mod_key in adatas.mod
+        }
+        # Compute guidance graph if not provided, do a sanity check
+        if guidance_graph is not None:
+            self.guidance_graph = guidance_graph
+        else:
+            self.guidance_graph = _construct_guidance_graph(self.adatas, mapping_df)
+        _check_guidance_graph_consisteny(self.guidance_graph, self.adatas)
+
+        #self.trainer = Trainer
+
+        self.module = DIAGVAE(
+            n_inputs=n_inputs,
+            n_batches=n_batches,
+            n_labels=n_labels,
+            gene_likelihoods=generative_distributions,
+            modalities=modalities,
+            guidance_graph=self.guidance_graph,
+            use_gmm_prior=gmm_priors,
+            semi_supervised=semi_supervised,
+            n_mixture_components=n_mixture_components,
+            common_scale=common_scale,
+            **model_kwargs,
+        )
+        
+        """
+        modalities = {name: adata.uns["diagvi_modality"] for name, adata in self.adatas.items()}
+        gmm_priors = {name: adata.uns["diagvi_gmm_prior"] for name, adata in self.adatas.items()}
+        semi_supervised = {
+            name: adata.uns["diagvi_semi_supervised"] for name, adata in self.adatas.items()
+        }
+        n_mixture_components = {
+            name: adata.uns["diagvi_n_mixture_components"] for name, adata in self.adatas.items()
+        }
+        # Compute guidance graph if not provided, do a sanity check
+        if guidance_graph is not None:
+            self.guidance_graph = guidance_graph
+        else:
+            self.guidance_graph = _construct_guidance_graph(self.adatas, mapping_df)
+        _check_guidance_graph_consisteny(self.guidance_graph, adatas)
+        """
+
+        """
         self.adatas = adatas
         self.input_names = list(adatas.keys())
         self.adata_managers = {
@@ -123,6 +196,7 @@ class DIAGVI(BaseModelClass, VAEMixin):
             f"generative distributions: {generative_distributions}"
         )
         self.init_params_ = self._get_init_params(locals())
+        """
 
     def train(
         self,
@@ -131,7 +205,7 @@ class DIAGVI(BaseModelClass, VAEMixin):
         devices: int | list[int] | str = "auto",
         train_size: float = 0.9,
         shuffle_set_split: bool = True,
-        batch_size: int = 1024,
+        batch_size: int = 512,
         # datasplitter_kwargs: dict | None = None,
         plan_kwargs: dict | None = None,  # kwargs passed to trainingplan
         **kwargs,
@@ -167,11 +241,13 @@ class DIAGVI(BaseModelClass, VAEMixin):
             )
             max_epochs = get_max_epochs_heuristic(min_obs)
             logger.info(f"max_epochs was approximated to {max_epochs}")
+        
         accelerator, devices, device = parse_device_args(
             accelerator=accelerator,
             devices=devices,
             return_device="torch",
         )
+        
         self.trainer = Trainer(
             max_epochs=max_epochs,
             enable_progress_bar=True,
@@ -185,46 +261,136 @@ class DIAGVI(BaseModelClass, VAEMixin):
             devices=devices,
             **kwargs,
         )
-        validation_size = 1 - train_size
-        self.train_indices_, self.test_indices_, self.validation_indices_ = [], [], []
-        train_dls, test_dls, val_dls = {}, {}, {}
-        for name, adm in self.adata_managers.items():
-            ds = DataSplitter(
-                adm,
-                train_size=train_size,
-                validation_size=validation_size,
-                batch_size=batch_size,
-                shuffle_set_split=shuffle_set_split,
-                distributed_sampler=use_distributed_sampler(kwargs.get("strategy", None)),
-            )
-            ds.setup()
-            train_dls[name] = ds.train_dataloader()
-            test_dls[name] = ds.test_dataloader()
-            val_dls[name] = ds.val_dataloader()
-            self.train_indices_.append(ds.train_idx)
-            self.test_indices_.append(ds.test_idx)
-            self.validation_indices_.append(ds.val_idx)
-        train_dl = TrainDL(train_dls)
-        val_dl = TrainDL(val_dls)
-        plan_kwargs = plan_kwargs if isinstance(plan_kwargs, dict) else {}
+
+        n_obs_0 = self.n_obs[self.input_names[0]]
+        n_obs_1 = self.n_obs[self.input_names[1]]
+
+        data_splitter = ContrastiveDataSplitter(self.adm, 
+                                                background_indices=range(n_obs_0), 
+                                                target_indices=list(range(n_obs_1)),
+                                                train_size=train_size,
+                                                batch_size =batch_size,
+                                                )
+        
         self._training_plan = DiagTrainingPlan(
             self.module,
             **plan_kwargs,
         )
+
+        data_splitter.setup()
+        train_dl = data_splitter.train_dataloader()
+        val_dl = data_splitter.val_dataloader()
+
+        # rename the batch keys
+        def rename_batch_keys(dataloader):
+            """Rename 'background' and 'target' to actual modality names."""
+            for batch in dataloader:
+                yield {
+                    self.input_names[0]: batch["background"],
+                    self.input_names[1]: batch["target"],
+                }
+        # Wrap iterators
+        train_dl_renamed = rename_batch_keys(train_dl)
+        val_dl_renamed = rename_batch_keys(val_dl) if val_dl else None
+
         if train_size == 1.0:
-            self.trainer.fit(self._training_plan, train_dl)
+            self.trainer.fit(self._training_plan, train_dl_renamed)
         else:
             self.trainer.fit(
-                self._training_plan, train_dataloaders=train_dl, val_dataloaders=val_dl
+                self._training_plan, train_dataloaders=train_dl_renamed, val_dataloaders=val_dl_renamed
             )
-        try:
-            self.history_ = self.trainer.logger.history
-        except AttributeError:
-            self.history_ = None
-        self.module.eval()
-        self.to_device(device)
-        self.is_trained_ = True
 
+    @classmethod
+    def setup_mudata(
+        cls,
+        mdata: MuData,
+        modalities: list[str], # list of 2 modalities from mdata.mod
+        batch_key: dict[str, str] | str | None = None,
+        labels_key: dict[str, str] | str | None = None,
+        layer: dict[str, str | None] | str | None = None,
+        likelihood: dict[str, Literal["nb", "zinb", "nbmixture", "normal"]] | str = "nb",
+        modality_type: dict[str, Literal["rna", "protein"]] | str = "rna",
+        gmm_prior: dict[str, bool] | bool = False,
+        semi_supervised: dict[str, bool] | bool = False,
+        n_mixture_components: dict[str, int] | int = 10,
+        unlabeled_category: dict[str, str] | str = "unknown",
+        **kwargs,
+    ):
+        
+        setup_method_args = cls._get_setup_method_args(**locals())
+
+        # Helper function to normalize parameters to dict format
+        def _broadcast_to_dict(param, modalities):
+            """Convert string/value to dict or validate dict has all modalities."""
+            if isinstance(param, dict):
+                # Validate that all modalities are present
+                for mod in modalities:
+                    if mod not in param:
+                        raise ValueError(
+                            f"Parameter dict must contain all modalities. Missing: {mod}"
+                        )
+                return param
+            else:
+                # Broadcast single value to all modalities
+                return {mod: param for mod in modalities}
+            
+        # Normalize all parameters to dict format
+        batch_key = _broadcast_to_dict(batch_key, modalities)
+        labels_key = _broadcast_to_dict(labels_key, modalities)
+        layer = _broadcast_to_dict(layer, modalities)
+        likelihood = _broadcast_to_dict(likelihood, modalities)
+        modality_type = _broadcast_to_dict(modality_type, modalities)
+        gmm_prior = _broadcast_to_dict(gmm_prior, modalities)
+        semi_supervised = _broadcast_to_dict(semi_supervised, modalities)
+        n_mixture_components = _broadcast_to_dict(n_mixture_components, modalities)
+        unlabeled_category = _broadcast_to_dict(unlabeled_category, modalities)
+
+         # Store configuration in each modality's uns
+        for mod_key in modalities:
+            adata = mdata.mod[mod_key]
+            adata.uns["diagvi_likelihood"] = likelihood[mod_key]
+            adata.uns["diagvi_modality"] = modality_type[mod_key]
+            adata.uns["diagvi_gmm_prior"] = gmm_prior[mod_key]
+            adata.uns["diagvi_semi_supervised"] = semi_supervised[mod_key]
+            adata.uns["diagvi_n_mixture_components"] = n_mixture_components[mod_key]
+
+        mudata_fields = []
+         # Add batch field if provided
+        for mod_key in modalities:
+
+            mudata_fields.append(
+                fields.MuDataLayerField(
+                    f"{mod_key.upper()}_X_KEY",
+                    layer = layer[mod_key],
+                    mod_key=mod_key,
+                    is_count_data=True,
+                    mod_required=True,
+                )
+            )
+            mudata_fields.append(
+                fields.MuDataCategoricalObsField(
+                    f"{mod_key.upper()}_BATCH_KEY",
+                    batch_key[mod_key],
+                    mod_key=mod_key
+                )
+            )
+
+            if labels_key[mod_key] is None:
+                label_field = fields.MuDataCategoricalObsField(f"{mod_key.upper()}_LABELS_KEY", labels_key[mod_key])
+            else:
+                label_field = fields.MuDataLabelsWithUnlabeledObsField(
+                    f"{mod_key.upper()}_LABELS_KEY", labels_key[mod_key], unlabeled_category[mod_key]
+                )
+            mudata_fields.append(label_field)
+
+        mdata.obs["_indices"] = np.arange(mdata.n_obs)
+
+        adata_manager = AnnDataManager(fields=mudata_fields, setup_method_args=setup_method_args)
+        adata_manager.validation_checks.check_fully_paired_mudata = False
+        adata_manager.register_fields(mdata, **kwargs)
+        cls.register_manager(adata_manager)    
+    
+        
     @classmethod
     def setup_anndata(
         cls,
@@ -433,6 +599,8 @@ class DIAGVI(BaseModelClass, VAEMixin):
         dict[np.ndarray]
             Dictionary mapping modality names to latent embeddings.
         """
+        if not self.is_trained_:
+            raise RuntimeError("Please train the model first.")
         if adatas is None:
             adatas = self.adatas
         if isinstance(adatas, dict):
